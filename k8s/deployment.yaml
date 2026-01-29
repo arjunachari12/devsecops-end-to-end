@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: devsecops-demo
+  namespace: devsecops
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: devsecops-demo
+  template:
+    metadata:
+      labels:
+        app: devsecops-demo
+    spec:
+      containers:
+        - name: app
+          # NOTE: The image intentionally uses :latest — Kyverno/Conftest/OPA should flag this
+          image: ghcr.io/example/devsecops-demo:latest
+          ports:
+            - containerPort: 8080
+          # Intentionally missing resource requests/limits (should be required by policy)
+          # Intentionally set privileged to true to demonstrate a security policy
+          securityContext:
+            privileged: true
+          env:
+            - name: PORT
+              value: "8080"

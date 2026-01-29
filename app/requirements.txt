@@ -1,0 +1,3 @@
+Flask==1.1.1  # intentionally old/insecure version (Snyk/D Dependabot demo)
+pyyaml==3.13     # insecure; unsafe yaml.load patterns often detected
+requests==2.19.1 # outdated package to trigger Snyk/Dependabot findings

@@ -1,0 +1,11 @@
+[[rules]]
+description = "Hardcoded dev secret - supersecret demo"
+regex = '''supersecret123!?'''
+	tags = ["secret"]
+
+# Generic AWS key pattern example (for teaching, not used by app)
+[[rules]]
+description = "AWS Access Key"
+regex = '''AKIA[0-9A-Z]{16}'''
+
+title = "Gitleaks config for DevSecOps training"

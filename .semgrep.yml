@@ -1,0 +1,21 @@
+rules:
+  - id: insecure-eval
+    patterns:
+      - pattern: eval(...)
+    message: "Using eval on untrusted input is insecure (RCE risk)."
+    languages: [python]
+    severity: ERROR
+
+  - id: insecure-yaml-load
+    patterns:
+      - pattern: yaml.load(...)
+    message: "yaml.load is unsafe; use yaml.safe_load instead."
+    languages: [python]
+    severity: WARNING
+
+  - id: insecure-subprocess-shell
+    patterns:
+      - pattern: subprocess.*shell=True
+    message: "subprocess with shell=True can lead to command injection."
+    languages: [python]
+    severity: WARNING

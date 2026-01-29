@@ -1,0 +1,174 @@
+name: DevSecOps E2E Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+# One job that runs the full pipeline sequentially so students can see each step clearly.
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      ACR_NAME: ${{ secrets.ACR_NAME }}       # expected in repository secrets (overridden if Terraform creates ACR)
+      ACR_RESOURCE_GROUP: ${{ secrets.ACR_RESOURCE_GROUP }}
+      AKS_NAME: ${{ secrets.AKS_NAME }}        # fallback AKS name if Terraform is not used
+      RESOURCE_GROUP: ${{ secrets.ACR_RESOURCE_GROUP }}  # fallback resource group
+      CREATE_ACR: false                         # set to true when you want CI to create an ACR
+      AZ_LOCATION: eastus                       # Terraform default location (can be overridden)
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python for local scans
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      # 1) Gitleaks: detect hard-coded secrets early
+      - name: Gitleaks scan
+        uses: zricethezav/gitleaks-action@v1
+        with:
+          args: --path=. --verbose
+        env:
+          GITLEAKS_ARGS: "--concurrency=4"
+
+      # 2) Semgrep: detect insecure code patterns
+      - name: Semgrep scan
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: .semgrep.yml
+
+      # 3) CodeQL: static analysis for Python
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v2
+        with:
+          languages: 'python'
+
+      - name: Run CodeQL Analysis
+        uses: github/codeql-action/analyze@v2
+
+      # 4) Snyk: open-source dependency scanning
+      - name: Snyk Scan (Python)
+        uses: snyk/actions@master
+        with:
+          args: test --file=app/requirements.txt --severity-threshold=high
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+      # 5) Terraform fmt + validate
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: 1.5.0
+
+      - name: Terraform fmt check
+        working-directory: ./terraform
+        run: |
+          terraform init -input=false
+          terraform fmt -check -recursive
+
+      - name: Terraform validate
+        working-directory: ./terraform
+        run: terraform validate
+
+      # 6) Checkov scan for Terraform
+      - name: Checkov scan
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: ./terraform
+
+      # 7) Conftest (OPA) policy checks
+      - name: Conftest - deny :latest
+        run: |
+          docker run --rm -v "$PWD":/workspace instrumenta/conftest test /workspace/k8s/deployment.yaml -p /workspace/policies/conftest
+
+      # 8) Build & push Docker image to ACR (requires secrets & ACR set up)
+      - name: Login to Azure
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      # If you want GitHub Actions to provision infrastructure, terraform apply runs here.
+      - name: Terraform apply (provision AKS & optional ACR)
+        working-directory: ./terraform
+        env:
+          TF_VAR_resource_group_name: ${{ env.RESOURCE_GROUP }}
+          TF_VAR_aks_name: ${{ env.AKS_NAME }}
+          TF_VAR_location: ${{ env.AZ_LOCATION }}
+          TF_VAR_create_acr: ${{ env.CREATE_ACR }}
+          TF_VAR_acr_name: ${{ env.ACR_NAME }}
+        run: |
+          terraform init -input=false
+          terraform apply -auto-approve
+
+      - name: Get Terraform outputs
+        working-directory: ./terraform
+        id: tf_outputs
+        run: |
+          ACR_NAME_OUT=$(terraform output -raw acr_name 2>/dev/null || echo "")
+          ACR_LOGIN_SERVER=$(terraform output -raw acr_login_server 2>/dev/null || echo "")
+          AKS_NAME_OUT=$(terraform output -raw aks_name 2>/dev/null || echo "")
+          RESOURCE_GROUP_OUT=$(terraform output -raw resource_group_name 2>/dev/null || echo "")
+          echo "ACR_NAME=${ACR_NAME_OUT}" >> $GITHUB_ENV
+          echo "ACR_LOGIN_SERVER=${ACR_LOGIN_SERVER}" >> $GITHUB_ENV
+          echo "AKS_NAME=${AKS_NAME_OUT}" >> $GITHUB_ENV
+          echo "RESOURCE_GROUP=${RESOURCE_GROUP_OUT}" >> $GITHUB_ENV
+
+      - name: Login to ACR
+        run: |
+          # Use ACR created by Terraform if present, otherwise fallback to repo secret
+          TARGET_ACR=${ACR_NAME:-${{ secrets.ACR_NAME }}}
+          az acr login --name $TARGET_ACR
+
+      - name: Determine image tag
+        run: |
+          if [ -n "$ACR_LOGIN_SERVER" ]; then
+            echo "IMAGE_TAG=$ACR_LOGIN_SERVER/devsecops-demo:${GITHUB_SHA}" >> $GITHUB_ENV
+          else
+            echo "IMAGE_TAG=${ACR_NAME:-${{ secrets.ACR_NAME }}}.azurecr.io/devsecops-demo:${GITHUB_SHA}" >> $GITHUB_ENV
+          fi
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./app
+          push: true
+          tags: ${{ env.IMAGE_TAG }}
+
+      # 9) Deploy to AKS (requires AKS context via azure/aks-set-context)
+      - name: Set AKS context
+        uses: azure/aks-set-context@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          resource-group: ${{ env.RESOURCE_GROUP }}
+          cluster-name: ${{ env.AKS_NAME }}
+
+      - name: Update deployment image and apply
+        run: |
+          # update image using the IMAGE_TAG computed from Terraform output or fallback secret
+          kubectl set image -n devsecops deployment/devsecops-demo app=${IMAGE_TAG} --record || true
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/deployment.yaml
+          kubectl apply -f k8s/service.yaml
+
+      # 10) Apply Kyverno policies to the cluster
+      - name: Apply Kyverno policies
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/kyverno/kyverno/main/definitions/release/install.yaml || true
+          kubectl apply -f policies/kyverno/
+
+      - name: Post-deploy: Run conftest against live manifest
+        run: |
+          kubectl get deployment devsecops-demo -n devsecops -o yaml > /tmp/devsecops.yaml || true
+          docker run --rm -v "$PWD":/workspace instrumenta/conftest test /tmp/devsecops.yaml -p /workspace/policies/conftest || true
+
+# Notes:
+# - All credentials (AZURE_CREDENTIALS, SNYK_TOKEN, ACR_NAME, AKS_NAME, ACR_RESOURCE_GROUP) must be stored in GitHub Secrets.
+# - Steps are ordered to fail-fast on security findings; any failing step will stop the job and mark the run as failed.
+# - This pipeline is intentionally verbose and heavily commented for teaching.
